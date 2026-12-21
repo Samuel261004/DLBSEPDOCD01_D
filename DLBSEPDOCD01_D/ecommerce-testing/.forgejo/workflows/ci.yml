@@ -1,0 +1,177 @@
+name: E-Commerce CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: ecommerce
+          POSTGRES_USER: ecommerce
+          POSTGRES_PASSWORD: ecommerce_demo_password
+        options: >-
+          --health-cmd "pg_isready -U ecommerce -d ecommerce"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Quellcode auschecken
+        uses: actions/checkout@v4
+
+      - name: Node.js einrichten
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            application/frontend/package-lock.json
+
+      - name: Maven installieren
+        run: |
+          apt-get update
+          apt-get install --yes maven docker.io python3 python3-venv
+
+      - name: Java einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+          cache-dependency-path: application/backend/pom.xml
+
+      - name: npm-Abhängigkeiten installieren
+        run: |
+          npm ci
+          npm ci --prefix application/frontend
+
+      - name: npm-Abhängigkeiten auf Schwachstellen prüfen
+        run: |
+          npm audit --audit-level=moderate
+          npm audit --prefix application/frontend --audit-level=moderate
+
+      - name: Semgrep installieren
+        run: |
+          python3 -m venv /tmp/semgrep
+          /tmp/semgrep/bin/pip install --disable-pip-version-check semgrep==1.189.0 checkov==3.4.15
+          mkdir -p reports/security
+
+      - name: SAST und Secrets prüfen
+        run: |
+          /tmp/semgrep/bin/semgrep scan \
+            --config p/java \
+            --config p/typescript \
+            --config p/security-audit \
+            --config p/secrets \
+            --error \
+            --severity ERROR \
+            --metrics=off \
+            --sarif \
+            --output reports/security/semgrep.sarif \
+            --exclude node_modules \
+            --exclude target \
+            --exclude dist \
+            --exclude runner-data \
+            .
+
+      - name: Docker-Compose-Konfiguration prüfen
+        run: |
+          /tmp/semgrep/bin/checkov \
+            --file docker-compose.yml \
+            --framework docker_compose \
+            --soft-fail \
+            --output cli,json \
+            --output-file-path console,reports/security/checkov.json
+
+      - name: Abhängigkeiten, Secrets und Infrastruktur prüfen
+        run: |
+          curl -fsSL \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz \
+            -o /tmp/trivy_0.77.0_Linux-64bit.tar.gz
+          curl -fsSL \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_checksums.txt \
+            -o /tmp/trivy-checksums.txt
+          (cd /tmp && grep 'trivy_0.77.0_Linux-64bit.tar.gz$' trivy-checksums.txt | sha256sum --check -)
+          tar -xzf /tmp/trivy_0.77.0_Linux-64bit.tar.gz -C /tmp trivy
+          /tmp/trivy fs \
+            --scanners vuln,misconfig,secret \
+            --severity MEDIUM,HIGH,CRITICAL \
+            --exit-code 1 \
+            --format sarif \
+            --output reports/security/trivy.sarif \
+            --skip-dirs node_modules \
+            --skip-dirs application/frontend/node_modules \
+            --skip-dirs application/frontend/dist \
+            --skip-dirs application/backend/target \
+            --skip-dirs runner-data \
+            .
+
+      - name: Frontend bauen
+        run: npm run build --prefix application/frontend
+
+      - name: Backend bauen
+        run: mvn -B -f application/backend/pom.xml -DskipTests package
+
+      - name: Frontend-Unit-Tests ausführen
+        run: npm test -- --coverage --coverageDirectory=coverage
+        working-directory: application/frontend
+
+      - name: Backend-Unit- und Integrationstests ausführen
+        run: mvn -B -f application/backend/pom.xml test
+
+      - name: Chromium und Systemabhängigkeiten installieren
+        run: npx playwright install --with-deps chromium
+
+      - name: Backend für E2E-Tests starten
+        env:
+          SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/ecommerce
+          SPRING_DATASOURCE_USERNAME: ecommerce
+          SPRING_DATASOURCE_PASSWORD: ecommerce_demo_password
+          APP_CORS_ALLOWED_ORIGIN: http://localhost:5173
+        run: |
+          nohup mvn -B -f application/backend/pom.xml spring-boot:run \
+            > /tmp/ecommerce-backend.log 2>&1 &
+          echo $! > /tmp/ecommerce-backend.pid
+
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:8080/api/products > /dev/null; then
+              echo "Backend ist bereit."
+              exit 0
+            fi
+            sleep 2
+          done
+
+          cat /tmp/ecommerce-backend.log
+          exit 1
+
+      - name: OWASP ZAP DAST-Baseline-Scan
+        run: |
+          docker run --rm --network host \
+            ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c \
+            zap-baseline.py \
+            -t http://127.0.0.1:8080/api/products \
+            -I \
+            -m 5
+
+      - name: Playwright-E2E-Tests ausführen
+        run: npm run test:e2e
+
+      - name: Testberichte und Fehlerartefakte hochladen
+        if: always()
+        uses: https://data.forgejo.org/actions/upload-artifact@v3
+        with:
+          name: test-reports
+          if-no-files-found: warn
+          path: |
+            application/backend/target/surefire-reports/
+            application/frontend/coverage/
+            reports/junit/
+            reports/playwright/
+            reports/security/
+            test-results/

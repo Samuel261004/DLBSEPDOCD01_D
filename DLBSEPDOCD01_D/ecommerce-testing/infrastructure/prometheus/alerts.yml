@@ -1,0 +1,10 @@
+groups:
+  - name: ecommerce-security
+    rules:
+      - alert: AuthenticationFailureSpike
+        expr: increase(security_authentication_failures_total[5m]) >= 10
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Repeated failed authentication attempts

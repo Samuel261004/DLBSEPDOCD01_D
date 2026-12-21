@@ -1,0 +1,13 @@
+runner-data/
+.env
+node_modules/
+application/frontend/node_modules/
+application/frontend/dist/
+application/frontend/coverage/
+application/frontend/*.tsbuildinfo
+application/frontend/test-results/
+application/frontend/playwright-report/
+reports/junit/
+reports/playwright/
+application/backend/target/
+test-results/

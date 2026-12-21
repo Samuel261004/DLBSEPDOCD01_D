@@ -1,0 +1,175 @@
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: ecommerce-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: forgejo
+      POSTGRES_USER: forgejo
+      POSTGRES_PASSWORD: ${FORGEJO_DB_PASSWORD:?Set FORGEJO_DB_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - ecommerce-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U forgejo -d forgejo"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  forgejo:
+    image: codeberg.org/forgejo/forgejo:17
+    container_name: ecommerce-forgejo
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      USER_UID: 1000
+      USER_GID: 1000
+      FORGEJO__database__DB_TYPE: postgres
+      FORGEJO__database__HOST: postgres:5432
+      FORGEJO__database__NAME: forgejo
+      FORGEJO__database__USER: forgejo
+      FORGEJO__database__PASSWD: ${FORGEJO_DB_PASSWORD:?Set FORGEJO_DB_PASSWORD in .env}
+      FORGEJO__server__ROOT_URL: http://localhost:3000/
+      FORGEJO__server__HTTP_PORT: 3000
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:2222:22"
+    volumes:
+      - forgejo_data:/data
+    networks:
+      - ecommerce-network
+
+  docker-in-docker:
+    image: data.forgejo.org/oci/docker:dind
+    container_name: ecommerce-runner-docker
+    hostname: docker
+    privileged: true
+    restart: unless-stopped
+    profiles:
+      - actions
+    environment:
+      DOCKER_TLS_CERTDIR: /certs
+    volumes:
+      - docker_certs:/certs
+    networks:
+      ecommerce-network:
+        aliases:
+          - docker
+
+  artifact-proxy:
+    image: alpine/socat
+    restart: unless-stopped
+    profiles:
+      - actions
+    depends_on:
+      - docker-in-docker
+      - forgejo
+    network_mode: service:docker-in-docker
+    command: ["TCP-LISTEN:3000,fork,reuseaddr", "TCP:forgejo:3000"]
+
+  runner:
+    image: data.forgejo.org/forgejo/runner:13
+    container_name: ecommerce-runner
+    restart: unless-stopped
+    profiles:
+      - actions
+    depends_on:
+      - forgejo
+      - docker-in-docker
+      - artifact-proxy
+    environment:
+      DOCKER_HOST: tcp://docker:2376
+      DOCKER_CERT_PATH: /certs/client
+      DOCKER_TLS_VERIFY: "1"
+    volumes:
+      - ./runner-data:/data
+      - docker_certs:/certs:ro
+    command: forgejo-runner --config /data/config.yml daemon
+    networks:
+      - ecommerce-network
+
+  application-postgres:
+    image: postgres:16
+    container_name: ecommerce-app-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ecommerce
+      POSTGRES_USER: ecommerce
+      POSTGRES_PASSWORD: ${ECOMMERCE_DB_PASSWORD:?Set ECOMMERCE_DB_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - application_postgres_data:/var/lib/postgresql/data
+    networks:
+      - ecommerce-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ecommerce -d ecommerce"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./application/backend
+    container_name: ecommerce-backend
+    restart: unless-stopped
+    profiles:
+      - application
+    depends_on:
+      application-postgres:
+        condition: service_healthy
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://application-postgres:5432/ecommerce
+      SPRING_DATASOURCE_USERNAME: ecommerce
+      SPRING_DATASOURCE_PASSWORD: ${ECOMMERCE_DB_PASSWORD:?Set ECOMMERCE_DB_PASSWORD in .env}
+      APP_CORS_ALLOWED_ORIGIN: http://localhost:5173
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      - ecommerce-network
+
+  frontend:
+    build:
+      context: ./application/frontend
+    container_name: ecommerce-frontend
+    restart: unless-stopped
+    profiles:
+      - application
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5173:8080"
+    networks:
+      - ecommerce-network
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    container_name: ecommerce-prometheus
+    restart: unless-stopped
+    profiles:
+      - monitoring
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infrastructure/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+    networks:
+      - ecommerce-network
+
+volumes:
+  postgres_data:
+  forgejo_data:
+  docker_certs:
+  application_postgres_data:
+
+networks:
+  ecommerce-network:
+    driver: bridge

@@ -1,0 +1,11 @@
+{
+  "name": "ecommerce-testing",
+  "private": true,
+  "scripts": {
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@faker-js/faker": "^10.6.0",
+    "@playwright/test": "^1.51.0"
+  }
+}
